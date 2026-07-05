@@ -1,0 +1,15 @@
+.env
+.env.*
+node_modules/
+*.log
+*.tmp
+*.bak
+*.local
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+playwright-report/
+test-results/
+
