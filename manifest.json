@@ -1,7 +1,7 @@
 {
     "display_name": "后续消息队列",
     "name": "st_sequential_messages",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "author": "Codex",
     "description": "Arm follow-up text messages: after you manually send a message and the AI finishes replying, automatically send your preset follow-up messages.",
     "loading_order": 25,

@@ -1,6 +1,6 @@
 /* global jQuery, $, toastr */
 
-import { eventSource, event_types } from '../../../../script.js';
+import { eventSource, event_types, sendTextareaMessage } from '../../../../script.js';
 
 const MQ_STORAGE_KEY = 'st_sequential_messages_cards_v2';
 const LEGACY_STORAGE_KEY = 'st_sequential_messages_draft_v1';
@@ -13,6 +13,12 @@ let paused = false;
 let processing = false;
 let currentId = '';
 let lastFocusedId = '';
+let armedAt = 0;
+let waitingForManualReply = false;
+let userMessageSeenAfterArm = false;
+let aiReplySeenAfterArm = false;
+let idleProcessTimer = null;
+let lastTriggerReason = '';
 let lastEditorFocusAt = 0;
 let lastEditorBlurAt = 0;
 let lastEditorInputAt = 0;
@@ -119,7 +125,10 @@ function statusLabel(status) {
 function getStateText() {
     if (armed && paused) return '已暂停';
     if (armed && processing) return '正在自动发送后续消息';
-    if (armed) return '监听中：你发第一条后，我等 AI 回复完再接着发';
+    if (armed && waitingForManualReply && !userMessageSeenAfterArm) return '监听中：你先手动发第一条';
+    if (armed && waitingForManualReply && userMessageSeenAfterArm && !aiReplySeenAfterArm) return '已收到你的第一条，等 AI 回复完';
+    if (armed && waitingForManualReply && aiReplySeenAfterArm) return 'AI 已回复，准备自动续发';
+    if (armed) return '监听中：等 AI 回复完再接着发';
     return '未启用';
 }
 
@@ -300,6 +309,78 @@ function isSendButtonReady() {
     return !hasStop && !disabled;
 }
 
+function hasPendingQueueItem() {
+    return queue.some(x => x.status === 'pending' && String(x.text || '').trim());
+}
+
+function clearIdleProcessTimer() {
+    if (idleProcessTimer) {
+        clearTimeout(idleProcessTimer);
+        idleProcessTimer = null;
+    }
+}
+
+function resetArmSignals() {
+    waitingForManualReply = false;
+    userMessageSeenAfterArm = false;
+    aiReplySeenAfterArm = false;
+    lastTriggerReason = '';
+    armedAt = 0;
+    clearIdleProcessTimer();
+}
+
+function setMainTextareaValue(text) {
+    const $textarea = getTextarea();
+    if (!$textarea.length) throw new Error('找不到输入框 #send_textarea');
+    const el = /** @type {HTMLTextAreaElement} */ ($textarea[0]);
+    el.value = text;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    $textarea.trigger('input').trigger('change');
+}
+
+function scheduleProcessAfterAiIdle(reason = 'event') {
+    if (!armed || paused || processing) return;
+    if (!waitingForManualReply || !userMessageSeenAfterArm || !aiReplySeenAfterArm) return;
+    if (!hasPendingQueueItem()) {
+        armed = false;
+        resetArmSignals();
+        renderQueue(lastFocusedId);
+        return;
+    }
+
+    lastTriggerReason = reason;
+    updateStatusUi();
+    clearIdleProcessTimer();
+
+    const startedAt = Date.now();
+    const waitLoop = () => {
+        idleProcessTimer = null;
+        if (!armed || paused || processing) return;
+        if (!hasPendingQueueItem()) {
+            armed = false;
+            resetArmSignals();
+            renderQueue(lastFocusedId);
+            return;
+        }
+
+        if (isSendButtonReady()) {
+            waitingForManualReply = false;
+            console.log('[Follow-up Queue] AI idle, sending queued follow-up messages:', reason);
+            void processPendingQueue();
+            return;
+        }
+
+        if (Date.now() - startedAt > 45000) {
+            console.warn('[Follow-up Queue] still waiting for send button to become ready:', reason);
+        }
+
+        idleProcessTimer = setTimeout(waitLoop, 700);
+    };
+
+    idleProcessTimer = setTimeout(waitLoop, 350);
+}
+
 function waitForAiToFinish(timeoutMs = 180000) {
     return new Promise(resolve => {
         let settled = false;
@@ -340,23 +421,21 @@ function waitForAiToFinish(timeoutMs = 180000) {
 }
 
 async function sendText(text) {
-    const $textarea = getTextarea();
-    const $send = getSendButton();
-
-    if (!$textarea.length) throw new Error('找不到输入框 #send_textarea');
-    if (!$send.length) throw new Error('找不到发送按钮 #send_but');
-
-    $textarea.val('').trigger('input').trigger('change');
+    setMainTextareaValue('');
     await sleep(80);
-    $textarea.val(text).trigger('input').trigger('change');
+    setMainTextareaValue(text);
     await sleep(250);
 
-    const finishPromise = waitForAiToFinish();
-    try {
-        $send[0].click();
-    } catch {
-        $send.trigger('click');
+    if (typeof sendTextareaMessage === 'function') {
+        await sendTextareaMessage();
+        return 'sendTextareaMessage';
     }
+
+    const $send = getSendButton();
+    if (!$send.length) throw new Error('找不到发送按钮 #send_but');
+
+    const finishPromise = waitForAiToFinish();
+    $send[0]?.click?.();
     return finishPromise;
 }
 
@@ -372,6 +451,12 @@ function armQueue() {
     paused = false;
     processing = false;
     currentId = '';
+    armedAt = Date.now();
+    waitingForManualReply = true;
+    userMessageSeenAfterArm = false;
+    aiReplySeenAfterArm = false;
+    lastTriggerReason = '';
+    clearIdleProcessTimer();
     renderQueue(lastFocusedId);
     toast('info', '已启用等待：你现在正常发送第一条，AI 回复完后会自动发送后续消息');
 }
@@ -394,6 +479,7 @@ async function processPendingQueue() {
             paused = false;
             processing = false;
             currentId = '';
+            resetArmSignals();
             renderQueue(lastFocusedId);
             toast('success', '后续消息队列已完成');
             return;
@@ -422,6 +508,7 @@ async function processPendingQueue() {
             paused = false;
             processing = false;
             currentId = '';
+            resetArmSignals();
             renderQueue(item.id);
             toast('error', `后续消息发送失败：${item.error}`);
             return;
@@ -432,6 +519,7 @@ async function processPendingQueue() {
     paused = false;
     processing = false;
     currentId = '';
+    resetArmSignals();
     renderQueue(lastFocusedId);
 }
 
@@ -442,6 +530,7 @@ function stopQueue() {
     const current = queue.find(x => x.id === currentId && x.status === 'sending');
     if (current) current.status = 'pending';
     currentId = '';
+    resetArmSignals();
     renderQueue(lastFocusedId);
     toast('info', '后续消息队列已停止，不会再自动发送下一条');
 }
@@ -449,15 +538,34 @@ function stopQueue() {
 function registerManualReplyListener() {
     if (window.st_sequential_messages_generation_listener) return true;
     try {
+        const markUserMessage = () => {
+            if (!armed || processing || !waitingForManualReply) return;
+            userMessageSeenAfterArm = true;
+            lastTriggerReason = 'message_sent';
+            updateStatusUi();
+        };
+
+        const markAiReply = (reason) => {
+            if (!armed || paused || processing || !waitingForManualReply || !userMessageSeenAfterArm) return;
+            aiReplySeenAfterArm = true;
+            scheduleProcessAfterAiIdle(reason);
+        };
+
+        eventSource.on(event_types.MESSAGE_SENT, markUserMessage);
+        eventSource.on(event_types.USER_MESSAGE_RENDERED, markUserMessage);
+        eventSource.on(event_types.MESSAGE_RECEIVED, () => markAiReply('message_received'));
+        eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => markAiReply('character_message_rendered'));
         eventSource.on(event_types.GENERATION_ENDED, () => {
             if (!armed || paused || processing) return;
-            if (!queue.some(x => x.status === 'pending' && String(x.text || '').trim())) {
+            if (!hasPendingQueueItem()) {
                 armed = false;
+                resetArmSignals();
                 renderQueue(lastFocusedId);
                 return;
             }
-            console.log('[Follow-up Queue] detected manual AI reply finished, sending queued follow-up messages');
-            void processPendingQueue();
+            if (!waitingForManualReply || !userMessageSeenAfterArm) return;
+            aiReplySeenAfterArm = true;
+            scheduleProcessAfterAiIdle('generation_ended');
         });
 
         window.st_sequential_messages_generation_listener = true;
